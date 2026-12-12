@@ -13,8 +13,8 @@ const requireSeason = (req) => {
 
 const listDates = catchAsync(async (req, res) => {
   const season = requireSeason(req);
-  const dates = await snapshotService.listAvailableDates({ season });
-  res.send({ season, dates });
+  const { dates, endDate } = await snapshotService.listAvailableDates({ season });
+  res.send({ season, dates, endDate });
 });
 
 const getStandings = catchAsync(async (req, res) => {

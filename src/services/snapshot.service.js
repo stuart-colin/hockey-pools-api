@@ -1,6 +1,8 @@
 const { Roster, RosterSnapshot } = require('../models');
 const config = require('../config/config');
 const { logger } = require('../config/logger');
+const playoffSeasonService = require('./playoffSeason.service');
+const { planSnapshot, shouldBackfillClinchSnapshot } = require('../utils/playoffEnd');
 
 // Pool scoring rules. Mirrors the frontend `src/utils/points.js` exactly so a
 // snapshot's total matches what the leaderboard renders for the same point in
@@ -82,24 +84,40 @@ const computeYesterdayDate = (referenceDate = new Date()) => {
 
 const isValidDateStr = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 
+const sumPointsOnDate = async (seasonStr, dateStr) => {
+  const [row] = await RosterSnapshot.aggregate([
+    { $match: { season: seasonStr, date: dateStr } },
+    { $group: { _id: null, total: { $sum: '$points' } } },
+  ]);
+  return row ? row.total : null;
+};
+
+const latestSnapshotDateBefore = async (seasonStr, dateStr) => {
+  const doc = await RosterSnapshot.findOne({ season: seasonStr, date: { $lt: dateStr } })
+    .sort({ date: -1 })
+    .select('date')
+    .lean();
+  return doc ? doc.date : null;
+};
+
+const hasSnapshot = async (seasonStr, dateStr) => {
+  const doc = await RosterSnapshot.findOne({ season: seasonStr, date: dateStr }).select('_id').lean();
+  return Boolean(doc);
+};
+
 /**
  * Take a snapshot row per current Roster for the given season+date.
  *
- * Reads totals from the *currently* stored `Player.stats` — which is what the
- * caller (the noon-ET cron) just refreshed. Idempotent: running the same
- * season+date twice replaces existing rows.
+ * Reads totals from the *currently* stored `Player.stats`. Idempotent: running
+ * the same season+date twice replaces existing rows. Pass `rejectIfTotalBelow`
+ * to refuse the write when the live total has fallen under a prior snapshot
+ * (the offseason stat wipe).
  *
- * Returns a small summary suitable for logging.
- *
- * @param {{ season?: string, date?: string }} [opts]
+ * @param {string} seasonStr
+ * @param {string} dateStr
+ * @param {{ rejectIfTotalBelow?: number|null }} [opts]
  */
-const runDailySnapshot = async ({ season, date } = {}) => {
-  const seasonStr = season || inferCurrentSeason();
-  const dateStr = date || computeYesterdayDate();
-  if (!isValidDateStr(dateStr)) {
-    throw new Error(`Invalid snapshot date "${dateStr}" (expected YYYY-MM-DD)`);
-  }
-
+const writeSnapshotForDate = async (seasonStr, dateStr, { rejectIfTotalBelow = null } = {}) => {
   const rosters = await Roster.find({})
     .populate('center')
     .populate('left')
@@ -124,6 +142,14 @@ const runDailySnapshot = async ({ season, date } = {}) => {
       ownerName: roster.owner.name || 'Unknown',
       points,
     });
+  }
+
+  const total = computed.reduce((sum, row) => sum + row.points, 0);
+  if (!shouldBackfillClinchSnapshot(total, rejectIfTotalBelow)) {
+    logger.warn(
+      `Skipped snapshot season=${seasonStr} date=${dateStr}: live total ${total} is below prior total ${rejectIfTotalBelow}`
+    );
+    return { season: seasonStr, date: dateStr, rosters: 0, written: false, points: total };
   }
 
   // Dense competition rank (1, 2, 2, 4) by points desc.
@@ -160,11 +186,99 @@ const runDailySnapshot = async ({ season, date } = {}) => {
     await RosterSnapshot.bulkWrite(ops, { ordered: false });
   }
 
-  logger.info(
-    `Daily snapshot complete: season=${seasonStr} date=${dateStr} rosters=${computed.length}`
-  );
+  logger.info(`Daily snapshot complete: season=${seasonStr} date=${dateStr} rosters=${computed.length} points=${total}`);
 
-  return { season: seasonStr, date: dateStr, rosters: computed.length };
+  return { season: seasonStr, date: dateStr, rosters: computed.length, written: true, points: total };
+};
+
+/**
+ * Daily entry point used by the noon-ET player cache.
+ *
+ * Writes yesterday, then closes the season when that date is the clinching
+ * Cup Final game. A later run that is first to notice the Cup stores the
+ * clinch date from the schedule and does not snapshot "today." Once closed,
+ * every later call no-ops so a re-run cannot overwrite the final.
+ *
+ * An explicit `date` still writes while the season is open (manual backfill)
+ * and does not by itself close the season.
+ *
+ * @param {{ season?: string, date?: string }} [opts]
+ */
+const runDailySnapshot = async ({ season, date } = {}) => {
+  const seasonStr = season || inferCurrentSeason();
+  const explicitDate = Boolean(date);
+  const dateStr = date || computeYesterdayDate();
+  if (!isValidDateStr(dateStr)) {
+    throw new Error(`Invalid snapshot date "${dateStr}" (expected YYYY-MM-DD)`);
+  }
+
+  const storedEnd = await playoffSeasonService.getEndDate(seasonStr);
+  let cupDecided = false;
+  let clinchDate = null;
+  if (!storedEnd && !explicitDate) {
+    try {
+      const detected = await playoffSeasonService.findClinchDate(seasonStr);
+      cupDecided = detected.cupDecided;
+      clinchDate = detected.clinchDate;
+    } catch (error) {
+      logger.warn(`Cup clinch check failed; snapshot will still be written: ${error.message}`);
+    }
+  }
+
+  const clinchSnapshotExists = clinchDate ? await hasSnapshot(seasonStr, clinchDate) : false;
+  const decision = planSnapshot({
+    date: dateStr,
+    endDate: storedEnd,
+    cupDecided,
+    clinchDate,
+    clinchSnapshotExists,
+    explicitDate,
+  });
+
+  if (decision.action === 'skip') {
+    logger.info(
+      `Daily snapshot skipped: season=${seasonStr} date=${dateStr} reason=${decision.reason} endDate=${
+        decision.endDate || 'unknown'
+      }`
+    );
+    return {
+      season: seasonStr,
+      date: dateStr,
+      rosters: 0,
+      skipped: true,
+      reason: decision.reason,
+      endDate: decision.endDate || null,
+    };
+  }
+
+  if (decision.action === 'close') {
+    let backfill = null;
+    if (decision.backfill) {
+      const priorDate = await latestSnapshotDateBefore(seasonStr, decision.endDate);
+      const priorTotal = priorDate ? await sumPointsOnDate(seasonStr, priorDate) : null;
+      backfill = await writeSnapshotForDate(seasonStr, decision.endDate, { rejectIfTotalBelow: priorTotal });
+    }
+    const endDate = await playoffSeasonService.closeSeason(seasonStr, decision.endDate);
+    logger.info(
+      `Playoff snapshots closed: season=${seasonStr} endDate=${endDate} backfilled=${Boolean(backfill && backfill.written)}`
+    );
+    return {
+      season: seasonStr,
+      date: decision.endDate,
+      rosters: backfill ? backfill.rosters : 0,
+      skipped: !backfill || !backfill.written,
+      closed: true,
+      endDate,
+    };
+  }
+
+  const written = await writeSnapshotForDate(seasonStr, decision.date);
+  if (decision.action === 'write-and-close') {
+    const endDate = await playoffSeasonService.closeSeason(seasonStr, decision.endDate);
+    logger.info(`Playoff snapshots closed: season=${seasonStr} endDate=${endDate}`);
+    return { ...written, closed: true, endDate };
+  }
+  return written;
 };
 
 /**
@@ -177,11 +291,16 @@ const getTimeseries = async ({ season, from, to } = {}) => {
     throw new Error('season is required');
   }
 
+  const endDate = await playoffSeasonService.getEndDate(season);
+  let cap = to || null;
+  if (endDate && (!cap || endDate < cap)) {
+    cap = endDate;
+  }
   const filter = { season };
-  if (from || to) {
+  if (from || cap) {
     filter.date = {};
     if (from) filter.date.$gte = from;
-    if (to) filter.date.$lte = to;
+    if (cap) filter.date.$lte = cap;
   }
 
   const docs = await RosterSnapshot.find(filter).sort({ date: 1 }).lean();
@@ -214,12 +333,14 @@ const getTimeseries = async ({ season, from, to } = {}) => {
     return { rosterId, owner, ownerName, points };
   });
 
-  return { season, dates, series };
+  return { season, dates, series, endDate };
 };
 
 const getStandingsAtDate = async ({ season, date } = {}) => {
   if (!season) throw new Error('season is required');
   if (!isValidDateStr(date)) throw new Error(`Invalid date "${date}"`);
+  const endDate = await playoffSeasonService.getEndDate(season);
+  if (endDate && date > endDate) return [];
   const docs = await RosterSnapshot.find({ season, date })
     .sort({ rank: 1, points: -1 })
     .lean();
@@ -235,8 +356,11 @@ const getStandingsAtDate = async ({ season, date } = {}) => {
 
 const listAvailableDates = async ({ season } = {}) => {
   if (!season) throw new Error('season is required');
-  const dates = await RosterSnapshot.distinct('date', { season });
-  return dates.sort();
+  const endDate = await playoffSeasonService.getEndDate(season);
+  const filter = { season };
+  if (endDate) filter.date = { $lte: endDate };
+  const dates = await RosterSnapshot.distinct('date', filter);
+  return { dates: dates.sort(), endDate };
 };
 
 module.exports = {

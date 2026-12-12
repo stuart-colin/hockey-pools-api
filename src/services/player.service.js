@@ -196,8 +196,9 @@ const cachePlayers = async () => {
     logger.info(`Failed nhl_ids: ${failed.map((r) => r.nhl_id).join(', ')}`);
   }
 
-  // Side-effect: write today's roster snapshot for the History page. Wrapped
-  // in try/catch so a snapshot failure can never fail the player refresh
+  // Side-effect: write yesterday's roster snapshot for the History page.
+  // Once the Cup Final has been clinched and that date is stored, this no-ops.
+  // Wrapped in try/catch so a snapshot failure can never fail the player refresh
   // (which the daily cron depends on). Response shape is preserved.
   try {
     await snapshotService.runDailySnapshot();
